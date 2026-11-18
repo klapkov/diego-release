@@ -69,6 +69,7 @@
     advertise_preference_for_instance_address: p("diego.rep.advertise_preference_for_instance_address"),
     enable_unproxied_port_mappings: p("containers.proxy.enable_unproxied_port_mappings"),
     proxy_memory_allocation_mb: p("containers.proxy.additional_memory_allocation_mb"),
+    runtime_memory_overhead_mb: p("containers.runtime_memory_overhead_mb"),
     proxy_enable_http2: p("containers.proxy.enable_http2"),
     container_proxy_path: "/var/vcap/packages/proxy",
     container_proxy_config_path: "/var/vcap/data/rep/shared/garden/proxy_config",
@@ -119,6 +120,10 @@
 
   if config[:proxy_memory_allocation_mb] < 0
     raise "additional_memory_allocation_mb cannot be negative"
+  end
+
+  if config[:runtime_memory_overhead_mb] < 0
+    raise "runtime_memory_overhead_mb cannot be negative"
   end
 
   if_p("diego.executor.volman.driver_paths") do |value|

@@ -70,6 +70,26 @@ describe 'rep' do
 
   describe 'rep.json.erb' do
     let(:template) { job.template('config/rep.json') }
+
+    context 'runtime memory overhead' do
+      it 'defaults to zero and preserves the proxy allowance for existing cells' do
+        config = JSON.parse(rendered_template)
+        expect(config['runtime_memory_overhead_mb']).to eq(0)
+        expect(config['proxy_memory_allocation_mb']).to eq(32)
+      end
+
+      it 'renders an independent runtime allowance in MiB' do
+        deployment_manifest_fragment['containers']['runtime_memory_overhead_mb'] = 130
+        config = JSON.parse(rendered_template)
+        expect(config['runtime_memory_overhead_mb']).to eq(130)
+        expect(config['proxy_memory_allocation_mb']).to eq(32)
+      end
+
+      it 'rejects a negative runtime allowance' do
+        deployment_manifest_fragment['containers']['runtime_memory_overhead_mb'] = -1
+        expect { rendered_template }.to raise_error(/runtime_memory_overhead_mb cannot be negative/)
+      end
+    end
     
     context 'check if locket keepalive time is bigger than the timeout' do
       it 'fails if the keepalive time is bigger than timeout' do

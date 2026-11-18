@@ -1,0 +1,191 @@
+From 4ee8064e7963b620de582caf334719ce1ee9c602 Mon Sep 17 00:00:00 2001
+From: Konstantin Lapkov <k.lapkov@sap.com>
+Date: Wed, 18 Nov 2026 10:58:13 +0200
+Subject: [PATCH] Account for runtime memory allowance in application metrics
+
+Port CFAR-1567 to the Diego v2.138.0 executor pin. Preserve the proxy-only metrics path when allowance is zero, including Garden/Kata's reported quota. Cover task and LRP units, cached metrics, and unlimited allocations.
+---
+ containermetrics/reporters_runner_test.go |  2 +-
+ containermetrics/runtime_memory_test.go   | 67 +++++++++++++++++++++++
+ containermetrics/stats_reporter.go        | 31 ++++++++---
+ initializer/initializer.go                |  1 +
+ initializer/initializer_garden.go         |  1 +
+ 5 files changed, 92 insertions(+), 10 deletions(-)
+ create mode 100644 containermetrics/runtime_memory_test.go
+
+diff --git a/containermetrics/reporters_runner_test.go b/containermetrics/reporters_runner_test.go
+index 291988f02510d182d9cd95ff37b5cba44b60d312..6206cb50480ec55faccd3b0744df0da87c40a416 100644
+--- a/containermetrics/reporters_runner_test.go
++++ b/containermetrics/reporters_runner_test.go
+@@ -71,7 +71,7 @@ var _ = Describe("ReportersRunner", func() {
+ 	})
+ 
+ 	JustBeforeEach(func() {
+-		statsReporter = containermetrics.NewStatsReporter(fakeMetronClient, enableContainerProxy, float64(proxyMemoryAllocationMB*1024*1024), metricsCache)
++		statsReporter = containermetrics.NewStatsReporter(fakeMetronClient, enableContainerProxy, float64(proxyMemoryAllocationMB*1024*1024), 0, metricsCache)
+ 		cpuSpikeReporter := containermetrics.NewCPUSpikeReporter(fakeMetronClient)
+ 		reportersRunner = containermetrics.NewReportersRunner(logger, interval, fakeClock, fakeExecutorClient, statsReporter, cpuSpikeReporter)
+ 		process = ifrit.Invoke(reportersRunner)
+diff --git a/containermetrics/runtime_memory_test.go b/containermetrics/runtime_memory_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..0d7355d626f38b3fce6707bb537ddf7b24311596
+--- /dev/null
++++ b/containermetrics/runtime_memory_test.go
+@@ -0,0 +1,67 @@
++package containermetrics_test
++
++import (
++	"sync/atomic"
++	"testing"
++	"time"
++
++	mfakes "code.cloudfoundry.org/diego-logging-client/testhelpers"
++	"code.cloudfoundry.org/executor"
++	"code.cloudfoundry.org/executor/containermetrics"
++	"code.cloudfoundry.org/lager/v3/lagertest"
++)
++
++func TestRuntimeMemoryMetrics(t *testing.T) {
++	const mib = uint64(1024 * 1024)
++	for _, tc := range []struct {
++		name                             string
++		proxyEnabled, containerProxy     bool
++		runtimeMB, proxyMB               uint64
++		allocatedMB, reportedMB, usageMB uint64
++		wantQuotaMB, wantUsageMB         uint64
++	}{
++		{"LRP runtime and proxy", true, true, 130, 50, 244, 244, 122, 64, 32},
++		{"task runtime without proxy", true, false, 130, 50, 146, 146, 73, 16, 8},
++		{"LRP runtime with proxy disabled", false, true, 130, 50, 194, 194, 97, 64, 32},
++		{"zero preserves Garden Kata metrics", false, false, 0, 50, 64, 192, 32, 192, 32},
++		{"zero preserves existing proxy scaling and Garden quota", true, true, 0, 32, 96, 224, 48, 192, 32},
++		{"zero task ignores proxy allowance", true, false, 0, 32, 16, 16, 8, 16, 8},
++		{"unlimited does not underflow", true, false, 130, 50, 0, 0, 8, 0, 8},
++		{"equal allowance does not underflow", false, false, 130, 0, 130, 130, 65, 130, 65},
++		{"oversized allowance does not underflow", false, false, 130, 0, 64, 64, 32, 64, 32},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			metron := new(mfakes.FakeIngressClient)
++			reporter := containermetrics.NewStatsReporter(metron, tc.proxyEnabled,
++				float64(tc.proxyMB*mib), float64(tc.runtimeMB*mib), &atomic.Value{})
++			container := executor.Container{Guid: "container", MemoryLimit: tc.allocatedMB * mib}
++			container.EnableContainerProxy = tc.containerProxy
++			metric := executor.Metrics{
++				MetricsConfig: executor.MetricsConfig{Guid: "app"},
++				ContainerMetrics: executor.ContainerMetrics{
++					MemoryUsageInBytes: tc.usageMB * mib,
++					MemoryLimitInBytes: tc.reportedMB * mib,
++					DiskUsageInBytes:   7 * mib,
++				},
++			}
++			if err := reporter.Report(lagertest.NewTestLogger("metrics"), []executor.Container{container},
++				map[string]executor.Metrics{"container": metric}, time.Now()); err != nil {
++				t.Fatal(err)
++			}
++			if metron.SendAppMetricsCallCount() != 1 {
++				t.Fatal("expected one emitted application metric")
++			}
++			sent := metron.SendAppMetricsArgsForCall(0)
++			cached := reporter.Metrics()["container"]
++			if sent.MemoryBytesQuota != tc.wantQuotaMB*mib || cached.MemoryQuotaBytes != tc.wantQuotaMB*mib {
++				t.Fatalf("quota bytes: emitted=%d cached=%d want=%d", sent.MemoryBytesQuota, cached.MemoryQuotaBytes, tc.wantQuotaMB*mib)
++			}
++			if sent.MemoryBytes != tc.wantUsageMB*mib || cached.MemoryUsageBytes != tc.wantUsageMB*mib {
++				t.Fatalf("usage bytes: emitted=%d cached=%d want=%d", sent.MemoryBytes, cached.MemoryUsageBytes, tc.wantUsageMB*mib)
++			}
++			if sent.DiskBytes != 7*mib || metric.MemoryUsageInBytes != tc.usageMB*mib {
++				t.Fatal("unrelated metrics or input were changed")
++			}
++		})
++	}
++}
+diff --git a/containermetrics/stats_reporter.go b/containermetrics/stats_reporter.go
+index f95d9f50e7f942872598bd1395d24d56a6ef83f8..edc4e3a50156c0c7b526657c449e04e95b941824 100644
+--- a/containermetrics/stats_reporter.go
++++ b/containermetrics/stats_reporter.go
+@@ -21,20 +21,22 @@ type StatsReporter struct {
+ 	metronClient          loggingclient.IngressClient
+ 	enableContainerProxy  bool
+ 	proxyMemoryAllocation float64
++	runtimeMemoryOverhead float64
+ 	metricsCache          *atomic.Value
+ 	processor             MetricsProcessor
+ }
+ 
+-func NewStatsReporter(metronClient loggingclient.IngressClient, enableContainerProxy bool, proxyMemoryAllocation float64, metricsCache *atomic.Value) *StatsReporter {
+-	return NewStatsReporterWithProcessor(metronClient, enableContainerProxy, proxyMemoryAllocation, metricsCache, &DefaultMetricsProcessor{})
++func NewStatsReporter(metronClient loggingclient.IngressClient, enableContainerProxy bool, proxyMemoryAllocation float64, runtimeMemoryOverhead float64, metricsCache *atomic.Value) *StatsReporter {
++	return NewStatsReporterWithProcessor(metronClient, enableContainerProxy, proxyMemoryAllocation, runtimeMemoryOverhead, metricsCache, &DefaultMetricsProcessor{})
+ }
+ 
+-func NewStatsReporterWithProcessor(metronClient loggingclient.IngressClient, enableContainerProxy bool, proxyMemoryAllocation float64, metricsCache *atomic.Value, processor MetricsProcessor) *StatsReporter {
++func NewStatsReporterWithProcessor(metronClient loggingclient.IngressClient, enableContainerProxy bool, proxyMemoryAllocation float64, runtimeMemoryOverhead float64, metricsCache *atomic.Value, processor MetricsProcessor) *StatsReporter {
+ 	return &StatsReporter{
+ 		CPUInfos:              make(map[string]*CPUInfo),
+ 		enableContainerProxy:  enableContainerProxy,
+ 		metronClient:          metronClient,
+ 		proxyMemoryAllocation: proxyMemoryAllocation,
++		runtimeMemoryOverhead: runtimeMemoryOverhead,
+ 		metricsCache:          metricsCache,
+ 		processor:             processor,
+ 	}
+@@ -63,9 +65,25 @@ func (reporter *StatsReporter) Report(logger lager.Logger, containers []executor
+ 
+ 		previousCPUInfo := CPUInfos[guid]
+ 
++		totalOverhead := reporter.runtimeMemoryOverhead
+ 		if reporter.enableContainerProxy && container.EnableContainerProxy {
+-			metric.MemoryUsageInBytes = uint64(float64(metric.MemoryUsageInBytes) * reporter.scaleMemory(container))
++			totalOverhead += reporter.proxyMemoryAllocation
++		}
++
++		if reporter.runtimeMemoryOverhead == 0 && reporter.enableContainerProxy && container.EnableContainerProxy {
++			// Keep the existing proxy-only metrics path when runtime allowance is
++			// disabled, including Garden/Kata's reported memory limit.
++			memFloat := float64(container.MemoryLimit)
++			scaleFactor := (memFloat - reporter.proxyMemoryAllocation) / memFloat
++			metric.MemoryUsageInBytes = uint64(float64(metric.MemoryUsageInBytes) * scaleFactor)
+ 			metric.MemoryLimitInBytes = uint64(float64(metric.MemoryLimitInBytes) - reporter.proxyMemoryAllocation)
++		} else if totalOverhead > 0 {
++			memFloat := float64(container.MemoryLimit)
++			if memFloat > totalOverhead {
++				scaleFactor := (memFloat - totalOverhead) / memFloat
++				metric.MemoryUsageInBytes = uint64(float64(metric.MemoryUsageInBytes) * scaleFactor)
++				metric.MemoryLimitInBytes = uint64(memFloat - totalOverhead)
++			}
+ 		}
+ 
+ 		if len(metric.MetricsConfig.Tags) == 0 {
+@@ -138,8 +156,3 @@ func computeCPUPercent(timeSpentA, timeSpentB time.Duration, sampleTimeA, sample
+ 	// don't worry about overflowing int64. it's like, 30 years.
+ 	return float64((timeSpentB-timeSpentA)*100) / float64(sampleTimeB.UnixNano()-sampleTimeA.UnixNano())
+ }
+-
+-func (reporter *StatsReporter) scaleMemory(container executor.Container) float64 {
+-	memFloat := float64(container.MemoryLimit)
+-	return (memFloat - reporter.proxyMemoryAllocation) / memFloat
+-}
+diff --git a/initializer/initializer.go b/initializer/initializer.go
+index 7eb1ce69859fd340ec343c8c5f16dd237a69183a..ccb4c8c338edd414042e5d4a958220b0880b17c8 100644
+--- a/initializer/initializer.go
++++ b/initializer/initializer.go
+@@ -98,6 +98,7 @@ type ExecutorConfig struct {
+ 	PostSetupUser                         string                `json:"post_setup_user"`
+ 	ProxyEnableHttp2                      bool                  `json:"proxy_enable_http2"`
+ 	ProxyMemoryAllocationMB               int                   `json:"proxy_memory_allocation_mb,omitempty"`
++	RuntimeMemoryOverheadMB               int                   `json:"runtime_memory_overhead_mb,omitempty"`
+ 	ReadWorkPoolSize                      int                   `json:"read_work_pool_size,omitempty"`
+ 	ReservedExpirationTime                durationjson.Duration `json:"reserved_expiration_time,omitempty"`
+ 	SetCPUWeight                          bool                  `json:"set_cpu_weight,omitempty"`
+diff --git a/initializer/initializer_garden.go b/initializer/initializer_garden.go
+index 8312927df87bd21f7f8e8fd7de966efbbbc41544..1d0c9aa7d56ec063f01ad26be74b342669a3da98 100644
+--- a/initializer/initializer_garden.go
++++ b/initializer/initializer_garden.go
+@@ -289,6 +289,7 @@ func Initialize(
+ 		metronClient,
+ 		config.EnableContainerProxy,
+ 		float64(config.ProxyMemoryAllocationMB*megabytesToBytes),
++		float64(config.RuntimeMemoryOverheadMB*megabytesToBytes),
+ 		metricsCache,
+ 	)
+ 	cpuSpikeReporter := containermetrics.NewCPUSpikeReporter(metronClient)

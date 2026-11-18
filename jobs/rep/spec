@@ -263,6 +263,10 @@ properties:
   containers.proxy.additional_memory_allocation_mb:
     description: "Additional memory allocated to each container for the envoy proxy. This value must not be negative"
     default: 32
+
+  containers.runtime_memory_overhead_mb:
+    description: "Additional memory allocated to each container to account for runtime overhead (e.g. gVisor sentry, gofer, shim). Unlike proxy memory, this is applied to both LRP and task containers. This value must not be negative."
+    default: 0
   containers.proxy.enable_http2:
     description: "Whether envoy proxy advertises HTTP/2 support via ALPN."
     default: true

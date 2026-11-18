@@ -1,0 +1,41 @@
+schema_version: 1
+scope: Diego runtime memory allowance alongside the Garden/Kata fork
+release:
+  origin: https://github.com/klapkov/diego-release
+  branch: cfar-1567-runtime-memory-v2138
+  base_tag: v2.138.0
+  base: 199db823a533172db00aff41c8aaf2584db28505
+  gitlinks: unchanged upstream pins; local source is carried by patches
+sources:
+  executor:
+    origin: https://github.com/klapkov/executor
+    base: 6a416167482cf30d44cae2ae13d85c20167dbae7
+    local_commit: 4ee8064e7963b620de582caf334719ce1ee9c602
+    tree: 448943e3cb33d4974bf03211d0dd1398cf9df7fd
+    patch: executor.patch
+  rep:
+    origin: https://github.com/klapkov/rep
+    base: 8bdd3d81e11026ef7fdf9800de88721127b89a38
+    local_commit: 5d9675bee4a9fb4592ed2c014f31f621549a9810
+    tree: 601a951999c5ecc3f73366491c813ed89809c4fa
+    patch: rep.patch
+reference:
+  repository: https://github.tools.sap/cp-runtime/diego-release
+  branch: cfar-1567-runtime-memory-overhead-v2138
+  deployed_release_commit: f92d0b4cd583d6ab6a486c7ff9ff811a13c21602
+  deployed_executor: f94ecd4ee5e47259df371b45419ad5ab9e2e1604
+  deployed_rep: c704c080178ac424b39c18871dc25cccd72b2a25
+  reviewed_release_commit: 575309621856a7b2512afde5f2f6e209f7abf0d6
+  reviewed_executor: a374eb1f8f1c81b19fd4bcbcf168cc2302bb6718
+  reviewed_rep: a0104c9317dbfa7b2e904a3e606991ed354792c0
+  inline_source_commits:
+    - d52ab9922874118d0747aad02428720152e89244
+    - 057e4b86f88bada83a6e1292c0e5cc939d416715
+  retrieval: GitHub API commit diffs; reviewed rep/executor pins from release gitlinks and research project-state.yaml
+  port_differences:
+    - Adapt scheduling types to the v2.138.0 rep API.
+    - Retain original task admission and ordering when allowance is zero.
+    - Retain original proxy-only metrics calculation when allowance is zero.
+    - Do not charge runtime overhead for unlimited allocations during admission.
+    - Add allocation, admission, template, and metrics regression tests.
+publication: local only; no push, release upload, or deployment

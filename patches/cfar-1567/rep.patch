@@ -1,0 +1,369 @@
+From 5d9675bee4a9fb4592ed2c014f31f621549a9810 Mon Sep 17 00:00:00 2001
+From: Konstantin Lapkov <k.lapkov@sap.com>
+Date: Wed, 18 Nov 2026 10:58:13 +0200
+Subject: [PATCH] Add runtime memory allowance to LRP and task allocation
+
+Port CFAR-1567 to the Diego v2.138.0 rep pin. Keep zero-overhead task admission unchanged and avoid charging unlimited allocations. Include admission and allocation regression tests.
+---
+ auctioncellrep/auction_cell_rep.go            | 33 +++++++-
+ auctioncellrep/auction_cell_rep_test.go       | 81 +++++++++++++++++++
+ auctioncellrep/batch_container_allocator.go   | 25 ++++--
+ .../batch_container_allocator_test.go         | 44 ++++++++++
+ cmd/rep/main.go                               |  3 +-
+ 5 files changed, 176 insertions(+), 10 deletions(-)
+
+diff --git a/auctioncellrep/auction_cell_rep.go b/auctioncellrep/auction_cell_rep.go
+index c4a145e8ca130fdcafa751db7279acc466f4443b..e0dab57e04bfce08a1168fc0e99447b5e81c7a8f 100644
+--- a/auctioncellrep/auction_cell_rep.go
++++ b/auctioncellrep/auction_cell_rep.go
+@@ -40,6 +40,7 @@ type AuctionCellRep struct {
+ 	optionalPlacementTags    []string
+ 	enableContainerProxy     bool
+ 	proxyMemoryAllocation    int
++	runtimeMemoryOverhead    int
+ 	allocator                BatchContainerAllocator
+ }
+ 
+@@ -57,6 +58,7 @@ func New(
+ 	optionalPlacementTags []string,
+ 	proxyMemoryAllocation int,
+ 	enableContainerProxy bool,
++	runtimeMemoryOverhead int,
+ 	allocator BatchContainerAllocator,
+ ) *AuctionCellRep {
+ 	return &AuctionCellRep{
+@@ -73,6 +75,7 @@ func New(
+ 		optionalPlacementTags:    optionalPlacementTags,
+ 		enableContainerProxy:     enableContainerProxy,
+ 		proxyMemoryAllocation:    proxyMemoryAllocation,
++		runtimeMemoryOverhead:    runtimeMemoryOverhead,
+ 		allocator:                allocator,
+ 	}
+ }
+@@ -219,6 +222,9 @@ func (a *AuctionCellRep) State(logger lager.Logger) (rep.CellState, bool, error)
+ 		allocatedProxyMemory = a.proxyMemoryAllocation
+ 	}
+ 
++	// Runtime overhead is not advertised to the auctioneer in CellState.
++	// Perform includes it in admission checks; auctioneer scoring support is
++	// deferred to a separate CellState/API change (CFAR-1567).
+ 	state := rep.NewCellState(
+ 		a.cellID,
+ 		a.cellIndex,
+@@ -356,6 +362,9 @@ func (a *AuctionCellRep) Perform(logger lager.Logger, traceID string, work rep.W
+ 		if a.enableContainerProxy {
+ 			requiredMemory += int32(a.proxyMemoryAllocation)
+ 		}
++		if lrp.MemoryMB > 0 && a.runtimeMemoryOverhead > 0 {
++			requiredMemory += int32(a.runtimeMemoryOverhead)
++		}
+ 		if requiredMemory <= remainingMemory {
+ 			remainingMemory -= requiredMemory
+ 			lrpRequests = append(lrpRequests, lrp)
+@@ -364,13 +373,35 @@ func (a *AuctionCellRep) Perform(logger lager.Logger, traceID string, work rep.W
+ 		}
+ 	}
+ 
++	// Preserve the existing task allocation path when overhead is disabled.
++	// With runtime overhead enabled, tasks share the remaining budget with LRPs.
++	taskRequests := work.Tasks
++	if a.runtimeMemoryOverhead > 0 {
++		taskRequests = nil
++		sort.SliceStable(work.Tasks, func(i, j int) bool {
++			return work.Tasks[i].MemoryMB > work.Tasks[j].MemoryMB
++		})
++		for _, task := range work.Tasks {
++			requiredMemory := task.MemoryMB
++			if requiredMemory > 0 {
++				requiredMemory += int32(a.runtimeMemoryOverhead)
++			}
++			if requiredMemory <= remainingMemory {
++				remainingMemory -= requiredMemory
++				taskRequests = append(taskRequests, task)
++			} else {
++				failedWork.Tasks = append(failedWork.Tasks, task)
++			}
++		}
++	}
++
+ 	if a.evacuationReporter.Evacuating() {
+ 		return work, nil
+ 	}
+ 
+ 	unallocatedLRPs := a.allocator.BatchLRPAllocationRequest(logger, traceID, a.enableContainerProxy, a.proxyMemoryAllocation, lrpRequests)
+ 	failedWork.LRPs = append(failedWork.LRPs, unallocatedLRPs...)
+-	failedWork.Tasks = a.allocator.BatchTaskAllocationRequest(logger, traceID, work.Tasks)
++	failedWork.Tasks = append(failedWork.Tasks, a.allocator.BatchTaskAllocationRequest(logger, traceID, taskRequests)...)
+ 
+ 	return failedWork, nil
+ }
+diff --git a/auctioncellrep/auction_cell_rep_test.go b/auctioncellrep/auction_cell_rep_test.go
+index 857c01439f98247080a2818fa7fa3846d3bb897d..efcfd6b97efef79f8aad8eba631efc6652db9dc5 100644
+--- a/auctioncellrep/auction_cell_rep_test.go
++++ b/auctioncellrep/auction_cell_rep_test.go
+@@ -38,6 +38,7 @@ var _ = Describe("AuctionCellRep", func() {
+ 		placementTags, optionalPlacementTags []string
+ 		enableContainerProxy                 bool
+ 		proxyMemoryAllocation                int
++		runtimeMemoryOverhead                int
+ 
+ 		fakeContainerAllocator *fakes.FakeBatchContainerAllocator
+ 	)
+@@ -54,6 +55,7 @@ var _ = Describe("AuctionCellRep", func() {
+ 		commonErr = errors.New("Failed to fetch")
+ 		enableContainerProxy = false
+ 		proxyMemoryAllocation = 12
++		runtimeMemoryOverhead = 0
+ 		client.HealthyReturns(true)
+ 	})
+ 
+@@ -72,6 +74,7 @@ var _ = Describe("AuctionCellRep", func() {
+ 			optionalPlacementTags,
+ 			proxyMemoryAllocation,
+ 			enableContainerProxy,
++			runtimeMemoryOverhead,
+ 			fakeContainerAllocator,
+ 		)
+ 	})
+@@ -627,6 +630,84 @@ var _ = Describe("AuctionCellRep", func() {
+ 			Expect(failedWork.Tasks).To(ConsistOf(unsuccessfulTask))
+ 		})
+ 
++		Context("when evacuating with runtime overhead enabled", func() {
++			BeforeEach(func() {
++				runtimeMemoryOverhead = 130
++				evacuationReporter.EvacuatingReturns(true)
++			})
++
++			It("does not allocate any work with runtime overhead enabled", func() {
++				cellRep.Perform(logger, "trace", rep.Work{Tasks: []rep.Task{successfulTask}})
++				Expect(fakeContainerAllocator.BatchTaskAllocationRequestCallCount()).To(BeZero())
++			})
++		})
++
++		Context("runtime memory admission", func() {
++			BeforeEach(func() {
++				runtimeMemoryOverhead = 130
++				remainingCellMemory = 390 // 64+50+130 LRP, then 16+130 task
++				enableContainerProxy = true
++				proxyMemoryAllocation = 50
++				successfulLRP.MemoryMB = 64
++				unsuccessfulLRP.MemoryMB = 64
++				successfulTask.MemoryMB = 16
++				unsuccessfulTask.MemoryMB = 8
++			})
++
++			It("shares the exact remaining budget between LRPs and tasks", func() {
++				failed, err := cellRep.Perform(logger, "trace", rep.Work{
++					LRPs:  []rep.LRP{successfulLRP, unsuccessfulLRP},
++					Tasks: []rep.Task{unsuccessfulTask, successfulTask},
++				})
++				Expect(err).NotTo(HaveOccurred())
++				Expect(failed.LRPs).To(ConsistOf(unsuccessfulLRP))
++				Expect(failed.Tasks).To(ConsistOf(unsuccessfulTask))
++				_, _, _, _, lrps := fakeContainerAllocator.BatchLRPAllocationRequestArgsForCall(0)
++				_, _, tasks := fakeContainerAllocator.BatchTaskAllocationRequestArgsForCall(0)
++				Expect(lrps).To(Equal([]rep.LRP{successfulLRP}))
++				Expect(tasks).To(Equal([]rep.Task{successfulTask}))
++			})
++
++			It("returns executor allocation failures along with admission failures", func() {
++				fakeContainerAllocator.BatchTaskAllocationRequestReturns([]rep.Task{successfulTask})
++				failed, err := cellRep.Perform(logger, "trace", rep.Work{
++					LRPs: []rep.LRP{successfulLRP}, Tasks: []rep.Task{successfulTask, unsuccessfulTask},
++				})
++				Expect(err).NotTo(HaveOccurred())
++				Expect(failed.Tasks).To(ConsistOf(successfulTask, unsuccessfulTask))
++			})
++
++			Context("with unlimited memory", func() {
++				BeforeEach(func() {
++					remainingCellMemory = 0
++					enableContainerProxy = false
++					successfulLRP.MemoryMB = 0
++					successfulTask.MemoryMB = 0
++				})
++
++				It("does not charge runtime overhead for unlimited allocations", func() {
++					failed, err := cellRep.Perform(logger, "trace", rep.Work{
++						LRPs: []rep.LRP{successfulLRP}, Tasks: []rep.Task{successfulTask},
++					})
++					Expect(err).NotTo(HaveOccurred())
++					Expect(failed.LRPs).To(BeEmpty())
++					Expect(failed.Tasks).To(BeEmpty())
++				})
++			})
++		})
++
++		Context("when runtime overhead is zero", func() {
++			BeforeEach(func() { remainingCellMemory = 0 })
++
++			It("preserves task allocation order and leaves capacity checks to executor", func() {
++				successfulTask.MemoryMB = 8
++				unsuccessfulTask.MemoryMB = 16
++				cellRep.Perform(logger, "trace", rep.Work{Tasks: []rep.Task{successfulTask, unsuccessfulTask}})
++				_, _, tasks := fakeContainerAllocator.BatchTaskAllocationRequestArgsForCall(0)
++				Expect(tasks).To(Equal([]rep.Task{successfulTask, unsuccessfulTask}))
++			})
++		})
++
+ 		Context("when evacuating", func() {
+ 			BeforeEach(func() {
+ 				evacuationReporter.EvacuatingReturns(true)
+diff --git a/auctioncellrep/batch_container_allocator.go b/auctioncellrep/batch_container_allocator.go
+index f49fd7601f6dc1c1f479d3dbb4bf17c701a62515..1337c7b9c4a7595aab98b91d0c565c657b56f344 100644
+--- a/auctioncellrep/batch_container_allocator.go
++++ b/auctioncellrep/batch_container_allocator.go
+@@ -16,16 +16,18 @@ type BatchContainerAllocator interface {
+ }
+ 
+ type containerAllocator struct {
+-	generateInstanceGuid func() (string, error)
+-	stackPathMap         rep.StackPathMap
+-	executorClient       executor.Client
++	generateInstanceGuid    func() (string, error)
++	stackPathMap            rep.StackPathMap
++	executorClient          executor.Client
++	runtimeMemoryOverheadMB int
+ }
+ 
+-func NewContainerAllocator(instanceGuidGenerator func() (string, error), stackPathMap rep.StackPathMap, executorClient executor.Client) BatchContainerAllocator {
++func NewContainerAllocator(instanceGuidGenerator func() (string, error), stackPathMap rep.StackPathMap, executorClient executor.Client, runtimeMemoryOverheadMB int) BatchContainerAllocator {
+ 	return containerAllocator{
+-		generateInstanceGuid: instanceGuidGenerator,
+-		stackPathMap:         stackPathMap,
+-		executorClient:       executorClient,
++		generateInstanceGuid:    instanceGuidGenerator,
++		stackPathMap:            stackPathMap,
++		executorClient:          executorClient,
++		runtimeMemoryOverheadMB: runtimeMemoryOverheadMB,
+ 	}
+ }
+ 
+@@ -80,6 +82,9 @@ func (ca containerAllocator) BatchLRPAllocationRequest(logger lager.Logger, trac
+ 			memoryMB += proxyMemoryAllocation
+ 		}
+ 
++		if memoryMB > 0 && ca.runtimeMemoryOverheadMB > 0 {
++			memoryMB += ca.runtimeMemoryOverheadMB
++		}
+ 		resource := executor.NewResource(memoryMB, int(lrp.DiskMB), int(lrp.MaxPids))
+ 		containerGuid := rep.LRPContainerGuid(lrp.ProcessGuid, instanceGuid)
+ 
+@@ -125,7 +130,11 @@ func (ca containerAllocator) BatchTaskAllocationRequest(logger lager.Logger, tra
+ 		}
+ 
+ 		tags := buildTaskTags(task)
+-		resource := executor.NewResource(int(task.MemoryMB), int(task.DiskMB), int(task.MaxPids))
++		memoryMB := int(task.MemoryMB)
++		if memoryMB > 0 && ca.runtimeMemoryOverheadMB > 0 {
++			memoryMB += ca.runtimeMemoryOverheadMB
++		}
++		resource := executor.NewResource(memoryMB, int(task.DiskMB), int(task.MaxPids))
+ 		requests = append(requests, executor.NewAllocationRequest(task.TaskGuid, &resource, false, tags))
+ 	}
+ 
+diff --git a/auctioncellrep/batch_container_allocator_test.go b/auctioncellrep/batch_container_allocator_test.go
+index 53bcfa30ae89b4cce62359fbcc166e2b72466aee..ac74a423439d2e9e87e04742440b940ebace9d2b 100644
+--- a/auctioncellrep/batch_container_allocator_test.go
++++ b/auctioncellrep/batch_container_allocator_test.go
+@@ -21,6 +21,7 @@ var _ = Describe("ContainerAllocator", func() {
+ 	var (
+ 		enableContainerProxy      bool
+ 		proxyMemoryAllocation     int
++		runtimeMemoryOverheadMB   int
+ 		executorClient            *fake_client.FakeClient
+ 		linuxRootFSURL            string
+ 		fakeGenerateContainerGuid func() (string, error)
+@@ -35,6 +36,7 @@ var _ = Describe("ContainerAllocator", func() {
+ 		linuxRootFSURL = models.PreloadedRootFS(linuxStack)
+ 		enableContainerProxy = false
+ 		proxyMemoryAllocation = 12
++		runtimeMemoryOverheadMB = 0
+ 		executorClient = new(fake_client.FakeClient)
+ 		commonErr = errors.New("Failed to fetch")
+ 
+@@ -50,6 +52,7 @@ var _ = Describe("ContainerAllocator", func() {
+ 			fakeGenerateContainerGuid,
+ 			rep.StackPathMap{linuxStack: linuxPath},
+ 			executorClient,
++			runtimeMemoryOverheadMB,
+ 		)
+ 	})
+ 
+@@ -158,6 +161,29 @@ var _ = Describe("ContainerAllocator", func() {
+ 			})
+ 		})
+ 
++		Context("runtime memory allowance", func() {
++			BeforeEach(func() { runtimeMemoryOverheadMB = 130 })
++
++			It("adds runtime memory in MiB to LRPs, independently of proxy memory", func() {
++				allocator.BatchLRPAllocationRequest(logger, "trace", true, 50, []rep.LRP{lrp1})
++				_, _, requests := executorClient.AllocateContainersArgsForCall(0)
++				Expect(requests[0].MemoryMB).To(Equal(2048 + 50 + 130))
++			})
++
++			It("adds runtime memory without a proxy", func() {
++				allocator.BatchLRPAllocationRequest(logger, "trace", false, 50, []rep.LRP{lrp1})
++				_, _, requests := executorClient.AllocateContainersArgsForCall(0)
++				Expect(requests[0].MemoryMB).To(Equal(2048 + 130))
++			})
++
++			It("keeps unlimited LRPs unlimited even with proxy and runtime allowances", func() {
++				lrp1.MemoryMB = 0
++				allocator.BatchLRPAllocationRequest(logger, "trace", true, 50, []rep.LRP{lrp1})
++				_, _, requests := executorClient.AllocateContainersArgsForCall(0)
++				Expect(requests[0].MemoryMB).To(BeZero())
++			})
++		})
++
+ 		Describe("handling RootFS paths", func() {
+ 			var validLRP, invalidLRP rep.LRP
+ 
+@@ -337,6 +363,24 @@ var _ = Describe("ContainerAllocator", func() {
+ 		Describe("handling RootFS paths", func() {
+ 			var validTask, invalidTask rep.Task
+ 
++			Context("runtime memory allowance", func() {
++				BeforeEach(func() { runtimeMemoryOverheadMB = 130 })
++
++				It("adds the allowance to tasks without adding proxy memory", func() {
++					task1.MemoryMB = 16
++					allocator.BatchTaskAllocationRequest(logger, "trace", []rep.Task{task1})
++					_, _, requests := executorClient.AllocateContainersArgsForCall(0)
++					Expect(requests[0].MemoryMB).To(Equal(146))
++				})
++
++				It("keeps unlimited tasks unlimited", func() {
++					task1.MemoryMB = 0
++					allocator.BatchTaskAllocationRequest(logger, "trace", []rep.Task{task1})
++					_, _, requests := executorClient.AllocateContainersArgsForCall(0)
++					Expect(requests[0].MemoryMB).To(BeZero())
++				})
++			})
++
+ 			BeforeEach(func() {
+ 				resource1 := rep.NewResource(256, 512, 256)
+ 				placement1 := rep.NewPlacementConstraint("tests", []string{"pt-1"}, []string{"vd-1"})
+diff --git a/cmd/rep/main.go b/cmd/rep/main.go
+index 1312319d1082970a62b942bfebced65605365e3c..d6c9ed052ef02cbce66e1dca82dc7a5f46240d21 100644
+--- a/cmd/rep/main.go
++++ b/cmd/rep/main.go
+@@ -179,7 +179,7 @@ func main() {
+ 	url := repURL(repConfig)
+ 	address := repAddress(logger, repConfig)
+ 	cellPresence := initializeCellPresence(address, executorClient, logger, repConfig, preloadedRootFSesWithVersions, extraRootFSesWithVersions, url)
+-	batchContainerAllocator := auctioncellrep.NewContainerAllocator(auctioncellrep.GenerateGuid, rootFSMap, executorClient)
++	batchContainerAllocator := auctioncellrep.NewContainerAllocator(auctioncellrep.GenerateGuid, rootFSMap, executorClient, repConfig.RuntimeMemoryOverheadMB)
+ 	auctionCellRep := auctioncellrep.New(
+ 		repConfig.CellID,
+ 		repConfig.CellIndex,
+@@ -194,6 +194,7 @@ func main() {
+ 		repConfig.OptionalPlacementTags,
+ 		repConfig.ProxyMemoryAllocationMB,
+ 		repConfig.EnableContainerProxy,
++		repConfig.RuntimeMemoryOverheadMB,
+ 		batchContainerAllocator,
+ 	)
+ 
