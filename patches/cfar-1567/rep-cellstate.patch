@@ -1,0 +1,106 @@
+From 2d5963e55efac6b431f8dbf3ed8dece9b952eb09 Mon Sep 17 00:00:00 2001
+From: Konstantin Lapkov <k.lapkov@sap.com>
+Date: Thu, 10 Dec 2026 12:49:52 +0200
+Subject: [PATCH] Advertise runtime memory overhead in cell state
+
+Add RuntimeMemoryOverheadMB to CellState so the auctioneer can charge
+the runtime allowance when scoring and reserving LRPs and tasks
+(CFAR-1567). Older auctioneers ignore the field; older reps omit it.
+---
+ auctioncellrep/auction_cell_rep.go      |  4 +---
+ auctioncellrep/auction_cell_rep_test.go | 15 +++++++++++++++
+ resources.go                            |  3 +++
+ resources_test.go                       |  1 +
+ 4 files changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/auctioncellrep/auction_cell_rep.go b/auctioncellrep/auction_cell_rep.go
+index e0dab57..52d86bd 100644
+--- a/auctioncellrep/auction_cell_rep.go
++++ b/auctioncellrep/auction_cell_rep.go
+@@ -222,9 +222,6 @@ func (a *AuctionCellRep) State(logger lager.Logger) (rep.CellState, bool, error)
+ 		allocatedProxyMemory = a.proxyMemoryAllocation
+ 	}
+ 
+-	// Runtime overhead is not advertised to the auctioneer in CellState.
+-	// Perform includes it in admission checks; auctioneer scoring support is
+-	// deferred to a separate CellState/API change (CFAR-1567).
+ 	state := rep.NewCellState(
+ 		a.cellID,
+ 		a.cellIndex,
+@@ -241,6 +238,7 @@ func (a *AuctionCellRep) State(logger lager.Logger) (rep.CellState, bool, error)
+ 		a.placementTags,
+ 		a.optionalPlacementTags,
+ 		allocatedProxyMemory,
++		a.runtimeMemoryOverhead,
+ 	)
+ 
+ 	healthy := a.client.Healthy(logger)
+diff --git a/auctioncellrep/auction_cell_rep_test.go b/auctioncellrep/auction_cell_rep_test.go
+index efcfd6b..dd8127b 100644
+--- a/auctioncellrep/auction_cell_rep_test.go
++++ b/auctioncellrep/auction_cell_rep_test.go
+@@ -453,6 +453,21 @@ var _ = Describe("AuctionCellRep", func() {
+ 
+ 			Expect(state.VolumeDrivers).To(ConsistOf(volumeDrivers))
+ 			Expect(state.ProxyMemoryAllocationMB).To(Equal(0))
++			Expect(state.RuntimeMemoryOverheadMB).To(Equal(0))
++		})
++
++		Context("when runtimeMemoryOverhead is set", func() {
++			BeforeEach(func() {
++				runtimeMemoryOverhead = 130
++			})
++
++			It("advertises the runtime memory overhead independently of the proxy", func() {
++				state, _, err := cellRep.State(logger)
++				Expect(err).NotTo(HaveOccurred())
++
++				Expect(state.RuntimeMemoryOverheadMB).To(Equal(130))
++				Expect(state.ProxyMemoryAllocationMB).To(Equal(0))
++			})
+ 		})
+ 
+ 		Context("when enableContainerProxy is true", func() {
+diff --git a/resources.go b/resources.go
+index 18b83dc..e25efc4 100644
+--- a/resources.go
++++ b/resources.go
+@@ -36,6 +36,7 @@ type CellState struct {
+ 	PlacementTags           []string
+ 	OptionalPlacementTags   []string
+ 	ProxyMemoryAllocationMB int
++	RuntimeMemoryOverheadMB int
+ }
+ 
+ func NewCellState(
+@@ -54,6 +55,7 @@ func NewCellState(
+ 	placementTags []string,
+ 	optionalPlacementTags []string,
+ 	proxyMemoryAllocation int,
++	runtimeMemoryOverhead int,
+ ) CellState {
+ 	return CellState{
+ 		CellID:                  cellID,
+@@ -71,6 +73,7 @@ func NewCellState(
+ 		PlacementTags:           placementTags,
+ 		OptionalPlacementTags:   optionalPlacementTags,
+ 		ProxyMemoryAllocationMB: proxyMemoryAllocation,
++		RuntimeMemoryOverheadMB: runtimeMemoryOverhead,
+ 	}
+ }
+ 
+diff --git a/resources_test.go b/resources_test.go
+index 4c3a3cb..c9310cc 100644
+--- a/resources_test.go
++++ b/resources_test.go
+@@ -53,6 +53,7 @@ var _ = Describe("Resources", func() {
+ 			nil,
+ 			nil,
+ 			0,
++			0,
+ 		)
+ 	})
+ 
+-- 
+2.54.0 (Apple Git-157)
+

@@ -175,5 +175,6 @@ func BuildCellState(
 		placementTags,
 		optionalPlacementTags,
 		proxyMemoryAllocationMB,
+		0,
 	)
 }

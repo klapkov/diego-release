@@ -48,9 +48,19 @@ func (c *Cell) State() rep.CellState {
 	return c.state
 }
 
+// runtimeMemoryOverheadMB is the memory the cell's container runtime adds to
+// each memory-limited container. Unlimited containers are not charged, which
+// matches the rep's allocation.
+func (c *Cell) runtimeMemoryOverheadMB(res *rep.Resource) int32 {
+	if res.MemoryMB > 0 && c.state.RuntimeMemoryOverheadMB > 0 {
+		return int32(c.state.RuntimeMemoryOverheadMB)
+	}
+	return 0
+}
+
 func (c *Cell) ScoreForLRP(lrp *rep.LRP, startingContainerWeight, binPackFirstFitWeight float64) (float64, error) {
 	proxiedLRP := rep.Resource{
-		MemoryMB: lrp.Resource.MemoryMB + int32(c.state.ProxyMemoryAllocationMB),
+		MemoryMB: lrp.Resource.MemoryMB + int32(c.state.ProxyMemoryAllocationMB) + c.runtimeMemoryOverheadMB(&lrp.Resource),
 		DiskMB:   lrp.Resource.DiskMB,
 		MaxPids:  lrp.Resource.MaxPids,
 	}
@@ -85,34 +95,47 @@ func (c *Cell) ScoreForLRP(lrp *rep.LRP, startingContainerWeight, binPackFirstFi
 }
 
 func (c *Cell) ScoreForTask(task *rep.Task, startingContainerWeight float64) (float64, error) {
-	err := c.state.ResourceMatch(&task.Resource)
+	resource := task.Resource
+	resource.MemoryMB += c.runtimeMemoryOverheadMB(&task.Resource)
+
+	err := c.state.ResourceMatch(&resource)
 	if err != nil {
 		return 0, err
 	}
 
 	localityScore := LocalityOffset * len(c.state.Tasks)
-	resourceScore := c.state.ComputeScore(&task.Resource, startingContainerWeight)
+	resourceScore := c.state.ComputeScore(&resource, startingContainerWeight)
 	return resourceScore + float64(localityScore), nil
 }
 
 func (c *Cell) ReserveLRP(lrp *rep.LRP) error {
-	err := c.state.ResourceMatch(&lrp.Resource)
+	overheadMB := c.runtimeMemoryOverheadMB(&lrp.Resource)
+	resource := lrp.Resource
+	resource.MemoryMB += overheadMB
+
+	err := c.state.ResourceMatch(&resource)
 	if err != nil {
 		return err
 	}
 
 	c.state.AddLRP(lrp)
+	c.state.AvailableResources.MemoryMB -= overheadMB
 	c.workToCommit.LRPs = append(c.workToCommit.LRPs, *lrp)
 	return nil
 }
 
 func (c *Cell) ReserveTask(task *rep.Task) error {
-	err := c.state.ResourceMatch(&task.Resource)
+	overheadMB := c.runtimeMemoryOverheadMB(&task.Resource)
+	resource := task.Resource
+	resource.MemoryMB += overheadMB
+
+	err := c.state.ResourceMatch(&resource)
 	if err != nil {
 		return err
 	}
 
 	c.state.AddTask(task)
+	c.state.AvailableResources.MemoryMB -= overheadMB
 	c.workToCommit.Tasks = append(c.workToCommit.Tasks, *task)
 	return nil
 }

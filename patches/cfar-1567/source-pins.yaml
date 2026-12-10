@@ -19,6 +19,9 @@ sources:
     local_commit: 5d9675bee4a9fb4592ed2c014f31f621549a9810
     tree: 601a951999c5ecc3f73366491c813ed89809c4fa
     patch: rep.patch
+    cellstate_commit: 2d5963e55efac6b431f8dbf3ed8dece9b952eb09
+    cellstate_tree: 55b39c0804f0060b2a1c424a5d0e53983cd7be38
+    cellstate_patch: rep-cellstate.patch
 reference:
   repository: https://github.tools.sap/cp-runtime/diego-release
   branch: cfar-1567-runtime-memory-overhead-v2138
@@ -38,4 +41,5 @@ reference:
     - Retain original proxy-only metrics calculation when allowance is zero.
     - Do not charge runtime overhead for unlimited allocations during admission.
     - Add allocation, admission, template, and metrics regression tests.
+    - Advertise the allowance in CellState and charge it in auctioneer scoring and reservation.
 publication: local only; no push, release upload, or deployment

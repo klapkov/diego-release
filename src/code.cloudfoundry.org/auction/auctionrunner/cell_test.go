@@ -598,6 +598,118 @@ var _ = Describe("Cell", func() {
 		})
 	})
 
+	Describe("runtime memory overhead", func() {
+		var (
+			cellMemoryMB    int32
+			proxyMemoryMB   int
+			runtimeMemoryMB int
+			runtimeCell     *auctionrunner.Cell
+		)
+
+		BeforeEach(func() {
+			proxyMemoryMB = 0
+			runtimeMemoryMB = 130
+		})
+
+		JustBeforeEach(func() {
+			state := BuildCellState("cellID", 0, "the-zone", cellMemoryMB, 200, 50, false, 0, linuxOnlyRootFSProviders, nil, []string{}, []string{}, []string{}, proxyMemoryMB)
+			state.RuntimeMemoryOverheadMB = runtimeMemoryMB
+			runtimeCell = auctionrunner.NewCell(logger, "runtime-cell", client, state)
+		})
+
+		Context("when scoring an LRP", func() {
+			BeforeEach(func() {
+				cellMemoryMB = 199
+				proxyMemoryMB = 50
+			})
+
+			It("requires memory for the LRP, the proxy and the runtime overhead", func() {
+				_, err := runtimeCell.ScoreForLRP(BuildLRP("pg", "domain", 0, linuxRootFSURL, 20, 10, 10, []string{}), 0.0, 0.0)
+				Expect(err).To(MatchError("insufficient resources: memory"))
+
+				score, err := runtimeCell.ScoreForLRP(BuildLRP("pg", "domain", 0, linuxRootFSURL, 19, 10, 10, []string{}), 0.0, 0.0)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(score).To(BeNumerically(">", 0))
+			})
+
+			It("scores the cell as fuller than it would without the overhead", func() {
+				lrp := BuildLRP("pg", "domain", 0, linuxRootFSURL, 10, 10, 10, []string{})
+				withOverhead, err := runtimeCell.ScoreForLRP(lrp, 0.0, 0.0)
+				Expect(err).NotTo(HaveOccurred())
+
+				state := BuildCellState("cellID", 0, "the-zone", cellMemoryMB, 200, 50, false, 0, linuxOnlyRootFSProviders, nil, []string{}, []string{}, []string{}, proxyMemoryMB)
+				withoutOverhead, err := auctionrunner.NewCell(logger, "stock-cell", client, state).ScoreForLRP(lrp, 0.0, 0.0)
+				Expect(err).NotTo(HaveOccurred())
+
+				Expect(withOverhead).To(BeNumerically(">", withoutOverhead))
+			})
+
+			It("does not charge the runtime overhead to an LRP without a memory limit", func() {
+				_, err := runtimeCell.ScoreForLRP(BuildLRP("pg", "domain", 0, linuxRootFSURL, 0, 10, 10, []string{}), 0.0, 0.0)
+				Expect(err).NotTo(HaveOccurred())
+			})
+		})
+
+		Context("when scoring a task", func() {
+			BeforeEach(func() {
+				cellMemoryMB = 145
+			})
+
+			It("requires memory for the task and the runtime overhead", func() {
+				_, err := runtimeCell.ScoreForTask(BuildTask("tg", "domain", linuxRootFSURL, 16, 10, 10, []string{}, []string{}), 0.0)
+				Expect(err).To(MatchError("insufficient resources: memory"))
+
+				_, err = runtimeCell.ScoreForTask(BuildTask("tg", "domain", linuxRootFSURL, 15, 10, 10, []string{}, []string{}), 0.0)
+				Expect(err).NotTo(HaveOccurred())
+			})
+
+			It("does not charge the runtime overhead to a task without a memory limit", func() {
+				_, err := runtimeCell.ScoreForTask(BuildTask("tg", "domain", linuxRootFSURL, 0, 10, 10, []string{}, []string{}), 0.0)
+				Expect(err).NotTo(HaveOccurred())
+			})
+		})
+
+		Context("when reserving", func() {
+			BeforeEach(func() {
+				cellMemoryMB = 200
+			})
+
+			It("reserves the runtime overhead with each task", func() {
+				Expect(runtimeCell.ReserveTask(BuildTask("tg-1", "domain", linuxRootFSURL, 16, 10, 10, []string{}, []string{}))).To(Succeed())
+				Expect(runtimeCell.State().AvailableResources.MemoryMB).To(BeEquivalentTo(200 - 16 - 130))
+
+				err := runtimeCell.ReserveTask(BuildTask("tg-2", "domain", linuxRootFSURL, 16, 10, 10, []string{}, []string{}))
+				Expect(err).To(MatchError("insufficient resources: memory"))
+			})
+
+			It("reserves the runtime overhead with each LRP", func() {
+				Expect(runtimeCell.ReserveLRP(BuildLRP("pg-1", "domain", 0, linuxRootFSURL, 16, 10, 10, []string{}))).To(Succeed())
+				Expect(runtimeCell.State().AvailableResources.MemoryMB).To(BeEquivalentTo(200 - 16 - 130))
+
+				err := runtimeCell.ReserveLRP(BuildLRP("pg-2", "domain", 0, linuxRootFSURL, 16, 10, 10, []string{}))
+				Expect(err).To(MatchError("insufficient resources: memory"))
+			})
+
+			It("does not reserve the runtime overhead for unlimited containers", func() {
+				Expect(runtimeCell.ReserveTask(BuildTask("tg", "domain", linuxRootFSURL, 0, 10, 10, []string{}, []string{}))).To(Succeed())
+				Expect(runtimeCell.ReserveLRP(BuildLRP("pg", "domain", 0, linuxRootFSURL, 0, 10, 10, []string{}))).To(Succeed())
+				Expect(runtimeCell.State().AvailableResources.MemoryMB).To(BeEquivalentTo(200))
+			})
+
+			Context("when the runtime overhead is zero", func() {
+				BeforeEach(func() {
+					runtimeMemoryMB = 0
+				})
+
+				It("reserves only the declared memory", func() {
+					Expect(runtimeCell.ReserveTask(BuildTask("tg-1", "domain", linuxRootFSURL, 16, 10, 10, []string{}, []string{}))).To(Succeed())
+					Expect(runtimeCell.ReserveLRP(BuildLRP("pg-1", "domain", 0, linuxRootFSURL, 16, 10, 10, []string{}))).To(Succeed())
+					Expect(runtimeCell.State().AvailableResources.MemoryMB).To(BeEquivalentTo(200 - 16 - 16))
+				})
+			})
+		})
+	})
+
 	Describe("Commit", func() {
 		Context("with nothing to commit", func() {
 			It("does nothing and returns empty", func() {

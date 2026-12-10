@@ -4,7 +4,9 @@ This port adds `containers.runtime_memory_overhead_mb` to Diego v2.138.0.
 The default is zero. Rep adds the configured MiB allowance to limited LRP
 and task allocations. Executor removes that allowance from reported memory
 quota and scales memory usage in both emitted and cached application metrics.
-Proxy allowance still applies only to LRPs.
+Rep advertises the allowance in its cell state, and the auctioneer adds it when
+it scores and reserves memory-limited LRPs and tasks. Proxy allowance still
+applies only to LRPs.
 
 With runtime allowance set to zero, the original allocation, task ordering,
 and proxy-metrics paths remain active. Diego does not change Garden/Kata's
@@ -17,8 +19,9 @@ reviewed CFAR-1567 references, and deliberate port differences. The release
 origin is `https://github.com/klapkov/diego-release`. The local branch is
 `cfar-1567-runtime-memory-v2138`.
 
-The release keeps its upstream Rep and Executor gitlinks. The two patch files
-carry all source changes, including tests. This avoids gitlinks to unpublished
+The release keeps its upstream Rep and Executor gitlinks. The patch files
+carry all Rep and Executor source changes, including tests. Auctioneer changes
+are in this release tree under `src/code.cloudfoundry.org/auction`. This avoids gitlinks to unpublished
 objects. The prepared local checkout already contains the corresponding source
 commits in its Rep and Executor repositories.
 
@@ -34,7 +37,11 @@ git -C src/code.cloudfoundry.org/executor apply --check "$PWD/patches/cfar-1567/
 git -C src/code.cloudfoundry.org/rep apply --check "$PWD/patches/cfar-1567/rep.patch"
 git -C src/code.cloudfoundry.org/executor apply "$PWD/patches/cfar-1567/executor.patch"
 git -C src/code.cloudfoundry.org/rep apply "$PWD/patches/cfar-1567/rep.patch"
+git -C src/code.cloudfoundry.org/rep apply --check "$PWD/patches/cfar-1567/rep-cellstate.patch"
+git -C src/code.cloudfoundry.org/rep apply "$PWD/patches/cfar-1567/rep-cellstate.patch"
 ```
+
+Apply `rep-cellstate.patch` after `rep.patch`.
 
 The patch files are required build inputs. A checkout of the release commit
 alone contains the BOSH property but still references upstream source.
@@ -62,10 +69,22 @@ The direct Ruby command uses installed RSpec and BOSH template-test gems.
 host. `-ripaddr` supplies the standard library dependency expected by the
 existing Rep template.
 
+## Auctioneer capacity accounting, 2026-12-10
+
+| Check | Result |
+| --- | --- |
+| `go test ./auction/... ./rep ./rep/auctioncellrep ./executor/containermetrics` from `src/code.cloudfoundry.org` | PASS, including the auction simulation suite |
+| Negative control: new `auctionrunner` specs against the previous `cell.go` | 5 specs fail as expected; zero-allowance and unlimited-container specs pass both ways |
+| `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build` of `rep/cmd/rep` and `auctioneer/cmd/auctioneer` | PASS |
+| Replay `rep.patch` then `rep-cellstate.patch` against the upstream Rep base | PASS: tree matches the local source commit |
+
+The new `CellState` field has no JSON tag, like the neighbouring proxy field.
+Older auctioneers ignore it; older Reps omit it and the auctioneer treats it as
+zero. The auctioneer still charges the proxy allowance only when scoring LRPs,
+as upstream does.
+
 ## Remaining work
 
-Auctioneer scoring does not advertise the runtime allowance. Rep admission
-checks and Executor allocation enforce available memory on the cell.
 Full BOSH release packaging and runtime validation with the Garden/Kata fork
 have not run. Release publication requires either applying these source
 patches during the build or publishing the source commits and updating the
